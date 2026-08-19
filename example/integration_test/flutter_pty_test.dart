@@ -57,6 +57,27 @@ class OutputCollector {
   }
 }
 
+/// Pulls offers off a [Pty.listen] stream one at a time. The stream is a
+/// [ReceivePort] under the hood - single-subscription - so it can only be
+/// listened to once; this buffers arrivals behind that one subscription
+/// rather than calling `.first` repeatedly (which would try to re-listen).
+class OfferQueue {
+  OfferQueue(Stream<PtyOffer> offers) {
+    subscription = offers.listen(_pending.add);
+  }
+
+  late final StreamSubscription<PtyOffer> subscription;
+
+  final _pending = <PtyOffer>[];
+
+  Future<PtyOffer> next() async {
+    while (_pending.isEmpty) {
+      await Future.delayed(const Duration(milliseconds: 50));
+    }
+    return _pending.removeAt(0);
+  }
+}
+
 void main() {
   test('Pty works', () async {
     final pty = Pty.start(shell);
@@ -271,5 +292,159 @@ void main() {
       expect(await pty.exitCode, expectedCode);
     },
     skip: Platform.isWindows ? 'SIGKILL semantics differ on Windows' : null,
+  );
+
+  test(
+    'Pty.discard refuses before detach, and frees the last reference '
+    '(hanging up the line discipline, as documented)',
+    () async {
+      final pty = Pty.start(shell);
+      final childPid = pty.pid;
+      addTearDown(() => Process.killPid(childPid, ProcessSignal.sigkill));
+
+      expect(
+        () => pty.discard(),
+        throwsA(isA<StateError>()),
+        reason: 'discard() must refuse a pty that has not been detach()ed',
+      );
+
+      await pty.detach();
+      pty.discard();
+
+      // With no other fd holding the pty master open, discarding the only
+      // reference hangs up the line discipline and the child gets SIGHUP -
+      // this is documented behavior (see the plan's "ordering is
+      // safety-critical" note), not a bug. Observing it confirms discard()
+      // actually closed the descriptor rather than silently no-op'ing.
+      // The "child survives discard" property only holds once a *second*
+      // holder exists via the transfer functions - verified there instead.
+      var stillAlive = true;
+      for (var i = 0; i < 20 && stillAlive; i++) {
+        await Future.delayed(const Duration(milliseconds: 100));
+        final check = await Process.run('kill', ['-0', '$childPid']);
+        stillAlive = check.exitCode == 0;
+      }
+      expect(
+        stillAlive,
+        isFalse,
+        reason: 'discarding the only reference to the pty master must hang '
+            'up the line discipline and end the child (SIGHUP)',
+      );
+    },
+    skip: detachSkip,
+  );
+
+  // pty_listen only serves one listener per process (no stop function
+  // exists yet - matches real usage: an app listens once, for its whole
+  // lifetime), so every offer this file sends must go through this one
+  // call. Both the accept and reject flows live in a single test for
+  // exactly that reason.
+  test(
+    'cross-process handoff: reject lets the sender roll back, accept '
+    'transfers the fd and survives discard() once a second holder exists',
+    () async {
+      final endpointDir = Directory.systemTemp.createTempSync(
+        'flutter_pty_handoff_',
+      );
+      addTearDown(() => endpointDir.deleteSync(recursive: true));
+      final endpoint = '${endpointDir.path}/offer.sock';
+
+      final offers = OfferQueue(Pty.listen(endpoint));
+      addTearDown(offers.subscription.cancel);
+
+      // --- Reject path ---
+      final rejectedSource = Pty.start(shell);
+      addTearDown(rejectedSource.kill);
+      final rejectedCollector = OutputCollector(rejectedSource);
+
+      await rejectedSource.detach();
+
+      final rejectedOfferArrived = offers.next();
+      final rejectedSendResult = rejectedSource.send(
+        endpoint,
+        'reject-me'.toUtf8(),
+      );
+
+      final rejectedOffer = await rejectedOfferArrived;
+      expect(
+        utf8.decode(rejectedOffer.metadata),
+        'reject-me',
+        reason: 'metadata bytes must round-trip unchanged',
+      );
+
+      Pty.offerReply(rejectedOffer, false);
+
+      expect(
+        await rejectedSendResult,
+        isFalse,
+        reason: 'a rejected offer must resolve false',
+      );
+
+      // Rollback: resume() picks up exactly where a plain detach()/resume()
+      // cycle would - the pane never left.
+      rejectedSource.resume();
+      rejectedSource.write('echo ROLLBACK_OK$nl'.toUtf8());
+      await rejectedCollector.waitForOutput('ROLLBACK_OK');
+
+      // --- Accept path ---
+      final source = Pty.start(shell);
+      final childPid = source.pid;
+      addTearDown(() => Process.killPid(childPid, ProcessSignal.sigkill));
+
+      await source.detach();
+
+      final offerArrived = offers.next();
+      final sendResult = source.send(endpoint, 'accept-me'.toUtf8());
+
+      final offer = await offerArrived;
+      expect(utf8.decode(offer.metadata), 'accept-me');
+
+      final target = Pty.accept(offer, pid: childPid);
+      Pty.offerReply(offer, true);
+
+      expect(
+        await sendResult,
+        isTrue,
+        reason: 'sender must observe the accept ack',
+      );
+
+      target.resume();
+
+      final targetCollector = OutputCollector(target);
+      source.write('echo HANDOFF_OK$nl'.toUtf8());
+      await targetCollector.waitForOutput('HANDOFF_OK');
+
+      // A real second holder (target) now exists, so discarding the
+      // source's copy must NOT hang up the line discipline - unlike the
+      // isolated discard() test above, where it was the only reference.
+      source.discard();
+
+      target.write('echo STILL_ALIVE$nl'.toUtf8());
+      await targetCollector.waitForOutput('STILL_ALIVE');
+
+      final stillRunning = await Process.run('kill', ['-0', '$childPid']);
+      const expectedExitCode = 0;
+      expect(
+        stillRunning.exitCode,
+        expectedExitCode,
+        reason: 'discarding the source copy must not kill the child once '
+            'the target holds a real duplicate',
+      );
+
+      // An adopted handle is never this process's child, so the usual
+      // waitpid()-based exit thread never runs for it - read_loop's own
+      // EOF detection is the only signal available, and must still post
+      // to exitCode.
+      Process.killPid(childPid, ProcessSignal.sigkill);
+      const expectedAdoptedExitSignal = 0;
+      expect(
+        await target.exitCode,
+        expectedAdoptedExitSignal,
+        reason: 'an adopted handle must report its own EOF as an exit '
+            'signal, since waitpid() can never fire for a non-child '
+            'process',
+      );
+    },
+    skip: detachSkip,
   );
 }
