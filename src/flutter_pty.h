@@ -47,6 +47,10 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols);
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle);
 
+FFI_PLUGIN_EXPORT int pty_detach(PtyHandle *handle);
+
+FFI_PLUGIN_EXPORT int pty_resume(PtyHandle *handle);
+
 FFI_PLUGIN_EXPORT char *pty_error(void);
 
 #endif

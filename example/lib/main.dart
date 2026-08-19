@@ -51,10 +51,15 @@ class _MyAppState extends State<MyApp> {
             Expanded(
               child: Container(
                 constraints: const BoxConstraints.expand(),
-                child: SingleChildScrollView(
-                  child: Text(ptyOutout.toString()),
-                ),
+                child: SingleChildScrollView(child: Text(ptyOutout.toString())),
               ),
+            ),
+            const Divider(height: 1),
+            Row(
+              children: [
+                TextButton(onPressed: onDetach, child: const Text('Detach')),
+                TextButton(onPressed: onResume, child: const Text('Resume')),
+              ],
             ),
             const Divider(height: 1),
             Container(
@@ -74,6 +79,20 @@ class _MyAppState extends State<MyApp> {
         ),
       ),
     );
+  }
+
+  void onDetach() async {
+    ptyOutout.writeln('[detaching...]');
+    setState(() {});
+    await pty.detach();
+    ptyOutout.writeln('[detached]');
+    setState(() {});
+  }
+
+  void onResume() {
+    pty.resume();
+    ptyOutout.writeln('[resumed]');
+    setState(() {});
   }
 
   void onEnter(String text) {

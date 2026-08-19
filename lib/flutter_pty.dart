@@ -68,7 +68,7 @@ class Pty {
       'DISPLAY',
       'LC_TYPE',
       'HOME',
-      'PATH'
+      'PATH',
     };
 
     for (var entry in Platform.environment.entries) {
@@ -132,11 +132,24 @@ class Pty {
 
   final _exitCodeCompleter = Completer<int>();
 
+  Completer<void>? _quiescedCompleter;
+
   late final Pointer<PtyHandle> _handle;
 
   /// The output stream from the pseudo-terminal. Note that pseudo-terminals
   /// do not distinguish between stdout and stderr.
-  Stream<Uint8List> get output => _stdoutPort.cast();
+  ///
+  /// A zero-length chunk is never real output - it is the drain sentinel
+  /// [detach] waits for, so it is filtered out here rather than delivered
+  /// to listeners.
+  Stream<Uint8List> get output => _stdoutPort.cast<Uint8List>().where((chunk) {
+        if (chunk.isEmpty) {
+          _quiescedCompleter?.complete();
+          _quiescedCompleter = null;
+          return false;
+        }
+        return true;
+      });
 
   /// A `Future` which completes with the exit code of the process
   /// when the process completes.
@@ -196,6 +209,56 @@ class Pty {
   /// before any additional data is sent.
   void ackRead() {
     _bindings.pty_ack_read(_handle);
+  }
+
+  /// Pauses reading from the pseudo-terminal, within this process, without
+  /// killing the underlying process. The process keeps running; it will
+  /// simply block on its own output once the pty's kernel buffer fills.
+  ///
+  /// Throws a [StateError] if the pty was created with `ackRead: true` -
+  /// detaching a read loop blocked on an unacknowledged chunk isn't
+  /// supported.
+  ///
+  /// Completes once the native read thread has actually stopped and
+  /// [output] has drained. Call [resume] to start reading again.
+  ///
+  /// Throws a [StateError] if a previous [detach] call is still in
+  /// progress - overlapping calls would race for the same completer.
+  Future<void> detach() async {
+    if (_quiescedCompleter != null) {
+      throw StateError('Pty.detach() is already in progress');
+    }
+
+    final completer = Completer<void>();
+    _quiescedCompleter = completer;
+
+    final result = _bindings.pty_detach(_handle);
+
+    if (result != 0) {
+      _quiescedCompleter = null;
+      throw StateError('Failed to detach PTY: ackRead is enabled');
+    }
+
+    await completer.future.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () {},
+    );
+
+    // If output was never drained (e.g. nobody is listening to it), the
+    // timeout above fires without the `output` listener ever clearing
+    // this field - clear it here so a future detach() isn't locked out.
+    if (identical(_quiescedCompleter, completer)) {
+      _quiescedCompleter = null;
+    }
+  }
+
+  /// Resumes reading from the pseudo-terminal after a previous [detach].
+  void resume() {
+    final result = _bindings.pty_resume(_handle);
+
+    if (result != 0) {
+      throw StateError('Failed to resume PTY');
+    }
   }
 
   void _onExitCode(dynamic exitCode) {

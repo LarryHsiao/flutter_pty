@@ -2,10 +2,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 
 #include <pthread.h>
 #include <unistd.h>
 #include <termios.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
@@ -26,40 +28,118 @@ typedef struct PtyHandle
 
     bool ackRead;
 
+    Dart_Port stdout_port;
+
+    // A pipe used purely to wake the blocked read thread from pty_detach();
+    // writing a byte to wake_pipe[1] makes poll() on wake_pipe[0] return.
+    int wake_pipe[2];
+
+    // True once the read thread has returned, for any reason (detach
+    // request, EOF, or read error). Guarded by stop_mutex.
+    bool stopped;
+
+    pthread_mutex_t stop_mutex;
+
+    pthread_cond_t stop_cond;
+
 } PtyHandle;
-
-typedef struct ReadLoopOptions
-{
-    int fd;
-
-    pthread_mutex_t *mutex;
-
-    Dart_Port port;
-
-    bool waitForReadAck;
-
-} ReadLoopOptions;
 
 char *error_message = NULL;
 
 static void *read_loop(void *arg)
 {
-    ReadLoopOptions *options = (ReadLoopOptions *)arg;
+    PtyHandle *handle = (PtyHandle *)arg;
 
     char buffer[1024];
 
     while (1)
     {
-        if (options->waitForReadAck)
+        if (handle->ackRead)
         {
             // if we are in ack mode then we get a mutex here that is
-            // freed again once the chunk of data has been processed
-            pthread_mutex_lock(options->mutex);
+            // freed again once the chunk of data has been processed.
+            // This must happen exactly once per chunk: the poll/read
+            // retries below run in their own inner loops so that an
+            // EINTR or spurious wakeup never re-enters this lock while
+            // it's still held by this same thread (a plain pthread_mutex
+            // isn't recursive - locking it twice from one thread hangs).
+            pthread_mutex_lock(&handle->mutex);
         }
-        ssize_t n = read(options->fd, buffer, sizeof(buffer));
+
+        bool wake_requested = false;
+
+        while (1)
+        {
+            struct pollfd fds[2];
+
+            fds[0].fd = handle->ptm;
+            fds[0].events = POLLIN;
+            fds[0].revents = 0;
+
+            fds[1].fd = handle->wake_pipe[0];
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+
+            int ready = poll(fds, 2, -1);
+
+            if (ready < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+
+                // TODO: handle error
+                wake_requested = true;
+                break;
+            }
+
+            if (fds[1].revents & POLLIN)
+            {
+                // pty_detach() asked us to stop: drain the wake byte and exit.
+                char wake_byte;
+                read(handle->wake_pipe[0], &wake_byte, sizeof(wake_byte));
+                wake_requested = true;
+                break;
+            }
+
+            if (fds[0].revents & POLLIN)
+            {
+                break;
+            }
+
+            // Spurious wakeup - nothing to read yet, poll again.
+        }
+
+        if (wake_requested)
+        {
+            break;
+        }
+
+        ssize_t n;
+
+        while (1)
+        {
+            n = read(handle->ptm, buffer, sizeof(buffer));
+
+            if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+
+            break;
+        }
 
         if (n < 0)
         {
+            if (errno == EIO)
+            {
+                // On macOS a pty master reports EOF (the last slave fd
+                // closed) as read() == -1 with errno == EIO, not as a
+                // 0-byte read. Treat it the same as EOF.
+                break;
+            }
+
             // TODO: handle error
             break;
         }
@@ -75,27 +155,22 @@ static void *read_loop(void *arg)
         result.value.as_typed_data.length = n;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(options->port, &result);
+        Dart_PostCObject_DL(handle->stdout_port, &result);
     }
+
+    pthread_mutex_lock(&handle->stop_mutex);
+    handle->stopped = true;
+    pthread_cond_signal(&handle->stop_cond);
+    pthread_mutex_unlock(&handle->stop_mutex);
 
     return NULL;
 }
 
-static void start_read_thread(int fd, Dart_Port port, pthread_mutex_t *mutex, bool waitForReadAck)
+static void start_read_thread(PtyHandle *handle)
 {
-    ReadLoopOptions *options = malloc(sizeof(ReadLoopOptions));
-
-    options->fd = fd;
-
-    options->port = port;
-
-    options->mutex = mutex;
-
-    options->waitForReadAck = waitForReadAck;
-
     pthread_t _thread;
 
-    pthread_create(&_thread, NULL, &read_loop, options);
+    pthread_create(&_thread, NULL, &read_loop, handle);
 }
 
 typedef struct WaitExitOptions
@@ -194,8 +269,20 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     handle->pid = pid;
     pthread_mutex_init(&handle->mutex, NULL);
     handle->ackRead = options->ackRead;
+    handle->stdout_port = options->stdout_port;
 
-    start_read_thread(ptm, options->stdout_port, &handle->mutex, options->ackRead);
+    if (pipe(handle->wake_pipe) != 0)
+    {
+        error_message = "Failed to create wake pipe";
+        free(handle);
+        return NULL;
+    }
+
+    handle->stopped = false;
+    pthread_mutex_init(&handle->stop_mutex, NULL);
+    pthread_cond_init(&handle->stop_cond, NULL);
+
+    start_read_thread(handle);
 
     start_wait_exit_thread(pid, options->exit_port);
 
@@ -229,6 +316,59 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)
 {
     return handle->pid;
+}
+
+FFI_PLUGIN_EXPORT int pty_detach(PtyHandle *handle)
+{
+    if (handle->ackRead)
+    {
+        // Stopping a thread blocked on the ack mutex is a harder problem
+        // not needed yet - refuse rather than hang.
+        return -1;
+    }
+
+    pthread_mutex_lock(&handle->stop_mutex);
+
+    if (!handle->stopped)
+    {
+        char wake_byte = 1;
+        write(handle->wake_pipe[1], &wake_byte, sizeof(wake_byte));
+
+        while (!handle->stopped)
+        {
+            pthread_cond_wait(&handle->stop_cond, &handle->stop_mutex);
+        }
+    }
+
+    pthread_mutex_unlock(&handle->stop_mutex);
+
+    // A zero-length chunk is never posted by the normal read path (n <= 0
+    // always just breaks), so it's a safe, unambiguous drain sentinel that
+    // tells the Dart side the pty has gone fully quiet. `values` points at
+    // a real (if empty) buffer rather than NULL, since a 0-length memcpy
+    // from NULL is undefined behavior in C even though it copies nothing.
+    static uint8_t empty_chunk;
+
+    Dart_CObject result;
+    result.type = Dart_CObject_kTypedData;
+    result.value.as_typed_data.type = Dart_TypedData_kUint8;
+    result.value.as_typed_data.length = 0;
+    result.value.as_typed_data.values = &empty_chunk;
+
+    Dart_PostCObject_DL(handle->stdout_port, &result);
+
+    return 0;
+}
+
+FFI_PLUGIN_EXPORT int pty_resume(PtyHandle *handle)
+{
+    pthread_mutex_lock(&handle->stop_mutex);
+    handle->stopped = false;
+    pthread_mutex_unlock(&handle->stop_mutex);
+
+    start_read_thread(handle);
+
+    return 0;
 }
 
 FFI_PLUGIN_EXPORT char *pty_error(void)
