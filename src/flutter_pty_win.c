@@ -302,6 +302,102 @@ static void start_wait_exit_thread(HANDLE pid, Dart_Port port, HANDLE mutex)
     }
 }
 
+// The pseudo console Windows ships answers a program's device-attributes query
+// itself and drops the terminal's replies to OSC queries, so a program cannot
+// learn what the hosting terminal supports. Microsoft's redistributable ConPTY
+// (conpty.dll plus OpenConsole.exe, bundled beside this plugin) passes both
+// through. Use it when both files are present, and Windows' own otherwise.
+typedef HRESULT(WINAPI *CreatePseudoConsoleFn)(COORD, HANDLE, HANDLE, DWORD, HPCON *);
+typedef HRESULT(WINAPI *ResizePseudoConsoleFn)(HPCON, COORD);
+
+typedef struct ConptyApi
+{
+    CreatePseudoConsoleFn create;
+    ResizePseudoConsoleFn resize;
+} ConptyApi;
+
+// Writes into `path` the full path of `name` in this library's own folder.
+// Returns FALSE when it does not fit or no such file exists.
+static BOOL sibling_file(const WCHAR *name, WCHAR *path, DWORD capacity)
+{
+    HMODULE self = NULL;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)&sibling_file,
+                            &self))
+    {
+        return FALSE;
+    }
+
+    DWORD length = GetModuleFileNameW(self, path, capacity);
+
+    if (length == 0 || length >= capacity)
+    {
+        return FALSE;
+    }
+
+    WCHAR *separator = wcsrchr(path, L'\\');
+
+    if (separator == NULL || (separator - path) + 1 + wcslen(name) >= capacity)
+    {
+        return FALSE;
+    }
+
+    wcscpy_s(separator + 1, capacity - (separator + 1 - path), name);
+
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static ConptyApi load_conpty(void)
+{
+    ConptyApi system_api = {CreatePseudoConsole, ResizePseudoConsole};
+    WCHAR path[MAX_PATH];
+
+    // conpty.dll starts OpenConsole.exe; without it every spawn would fail.
+    if (!sibling_file(L"OpenConsole.exe", path, MAX_PATH) ||
+        !sibling_file(L"conpty.dll", path, MAX_PATH))
+    {
+        return system_api;
+    }
+
+    HMODULE library = LoadLibraryW(path);
+
+    if (library == NULL)
+    {
+        return system_api;
+    }
+
+    ConptyApi bundled = {
+        (CreatePseudoConsoleFn)GetProcAddress(library, "ConptyCreatePseudoConsole"),
+        (ResizePseudoConsoleFn)GetProcAddress(library, "ConptyResizePseudoConsole"),
+    };
+
+    if (bundled.create == NULL || bundled.resize == NULL)
+    {
+        FreeLibrary(library);
+        return system_api;
+    }
+
+    return bundled;
+}
+
+// Resolved once: a pseudo console must be resized by the implementation that
+// created it.
+static const ConptyApi *conpty(void)
+{
+    static ConptyApi api;
+    static BOOL loaded = FALSE;
+
+    if (!loaded)
+    {
+        api = load_conpty();
+        loaded = TRUE;
+    }
+
+    return &api;
+}
+
 typedef struct PtyHandle
 {
     PHANDLE inputWriteSide;
@@ -347,7 +443,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     HPCON hPty;
 
-    HRESULT result = CreatePseudoConsole(size, inputReadSide, outputWriteSide, 0, &hPty);
+    HRESULT result = conpty()->create(size, inputReadSide, outputWriteSide, 0, &hPty);
 
     if (FAILED(result))
     {
@@ -494,7 +590,7 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
     size.X = cols;
     size.Y = rows;
 
-    return ResizePseudoConsole(handle->hPty, size);
+    return conpty()->resize(handle->hPty, size);
 }
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)

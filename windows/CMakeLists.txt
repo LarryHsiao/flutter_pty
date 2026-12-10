@@ -12,6 +12,17 @@ project(${PROJECT_NAME} LANGUAGES CXX)
 # This can be changed to accomodate different builds.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src" "${CMAKE_CURRENT_BINARY_DIR}/shared")
 
+# Microsoft's redistributable ConPTY, loaded at run time by flutter_pty_win.c.
+# Only the x64 binaries are carried; another architecture falls back to the
+# pseudo console built into Windows. See conpty/README.md.
+set(flutter_pty_conpty_files "")
+if(NOT FLUTTER_TARGET_PLATFORM OR FLUTTER_TARGET_PLATFORM STREQUAL "windows-x64")
+  set(flutter_pty_conpty_files
+    "${CMAKE_CURRENT_SOURCE_DIR}/conpty/x64/conpty.dll"
+    "${CMAKE_CURRENT_SOURCE_DIR}/conpty/x64/OpenConsole.exe"
+  )
+endif()
+
 # List of absolute paths to libraries that should be bundled with the plugin.
 # This list could contain prebuilt libraries, or libraries created by an
 # external build triggered from this build file.
@@ -19,5 +30,6 @@ set(flutter_pty_bundled_libraries
   # Defined in ../src/CMakeLists.txt.
   # This can be changed to accomodate different builds.
   $<TARGET_FILE:flutter_pty>
+  ${flutter_pty_conpty_files}
   PARENT_SCOPE
 )
