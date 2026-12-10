@@ -9,6 +9,8 @@ flutter/
 # Visual Studio build-related files.
 x64/
 x86/
+# The bundled ConPTY binaries are source, not build output.
+!conpty/x64/
 
 # Visual Studio cache files
 # files ending in .cache can be ignored
