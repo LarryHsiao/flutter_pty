@@ -93,6 +93,20 @@ void main() {
     build.deleteSync(recursive: true);
   });
 
+  test('start passes the arguments and environment to the program', () async {
+    const expected = 'first second from-env';
+    final pty = Pty.start(
+      '/bin/sh',
+      arguments: ['-c', r'echo "$0 $1 $PTY_PROBE"', 'first', 'second'],
+      environment: {'PTY_PROBE': 'from-env'},
+    );
+    final output = StringBuffer();
+    pty.output.listen((chunk) => output.write(utf8.decode(chunk)));
+    addTearDown(pty.close);
+
+    await _until(() => output.toString().contains(expected), '$output');
+  });
+
   test('close ends the shell and its programs and frees the master', () async {
     final mastersBefore = _openMasters();
     final (pty, processes) = await _busyShell();
