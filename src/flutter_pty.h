@@ -71,6 +71,13 @@ FFI_PLUGIN_EXPORT int pty_resume(PtyHandle *handle);
 // send is a use-after-free of the native handle, not merely unsafe reading.
 FFI_PLUGIN_EXPORT int pty_discard(PtyHandle *handle);
 
+// POSIX only for now. Stops the read thread, closes the master descriptor
+// and frees the handle. Closing the last copy of the master hangs up the
+// terminal (SIGHUP), which ends shells that ignore SIGTERM. The handle is
+// invalid afterwards. Like pty_discard(), must not be called while a
+// pty_send() for this handle is still in flight.
+FFI_PLUGIN_EXPORT int pty_close(PtyHandle *handle);
+
 // Serves incoming offers at a Unix-socket path (POSIX) / named-pipe name
 // (Windows). Posts [offer_id, metadata] (int64, raw bytes) on offer_port
 // per arrival. Returns 0 on success, -1 on failure (including a second

@@ -488,6 +488,17 @@ class FlutterPtyBindings {
   late final _pty_discard =
       _pty_discardPtr.asFunction<int Function(ffi.Pointer<PtyHandle>)>();
 
+  int pty_close(ffi.Pointer<PtyHandle> handle) {
+    return _pty_close(handle);
+  }
+
+  late final _pty_closePtr =
+      _lookup<ffi.NativeFunction<ffi.Int Function(ffi.Pointer<PtyHandle>)>>(
+    'pty_close',
+  );
+  late final _pty_close =
+      _pty_closePtr.asFunction<int Function(ffi.Pointer<PtyHandle>)>();
+
   int pty_listen(ffi.Pointer<ffi.Char> endpoint, int offerPort) {
     return _pty_listen(endpoint, offerPort);
   }

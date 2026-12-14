@@ -66,7 +66,7 @@ class Pty {
     int rows = 25,
     int columns = 80,
     bool ackRead = false,
-  }) {
+  }) : _isAdopted = false {
     _ensureInitialized();
 
     _stdoutPort = ReceivePort();
@@ -151,7 +151,8 @@ class Pty {
   /// (the sender spawned the process, not us), so they read as empty.
   Pty._adopted(this._handle, this._stdoutPort, this._exitPort)
       : executable = '',
-        arguments = const [] {
+        arguments = const [],
+        _isAdopted = true {
     _exitPort.first.then(_onExitCode, onError: (_) {});
   }
 
@@ -164,6 +165,21 @@ class Pty {
   Completer<void>? _quiescedCompleter;
 
   late final Pointer<PtyHandle> _handle;
+
+  /// Whether this pty came from [accept] rather than [Pty.start].
+  final bool _isAdopted;
+
+  /// The pid remembered when [close] or [discard] freed the native handle.
+  /// Non-null means [_handle] must not be touched again.
+  int? _releasedPid;
+
+  bool get _isReleased => _releasedPid != null;
+
+  void _checkNotReleased() {
+    if (_isReleased) {
+      throw StateError('Pty is closed');
+    }
+  }
 
   /// The output stream from the pseudo-terminal. Note that pseudo-terminals
   /// do not distinguish between stdout and stderr.
@@ -209,10 +225,12 @@ class Pty {
   Future<int> get exitCode => _exitCodeCompleter.future;
 
   /// The process id of the process running in the pseudo-terminal.
-  int get pid => _bindings.pty_getpid(_handle);
+  int get pid => _releasedPid ?? _bindings.pty_getpid(_handle);
 
   /// Write data to the pseudo-terminal.
   void write(Uint8List data) {
+    if (_isReleased) return;
+
     final buf = malloc<Int8>(data.length);
     buf.asTypedList(data.length).setAll(0, data);
     _bindings.pty_write(_handle, buf.cast(), data.length);
@@ -221,6 +239,8 @@ class Pty {
 
   /// Resize the pseudo-terminal.
   void resize(int rows, int cols) {
+    if (_isReleased) return;
+
     _bindings.pty_resize(_handle, rows, cols);
   }
 
@@ -237,6 +257,8 @@ class Pty {
   /// This is needed when ackRead is set to true as the pty will wait for this signal to happen
   /// before any additional data is sent.
   void ackRead() {
+    if (_isReleased) return;
+
     _bindings.pty_ack_read(_handle);
   }
 
@@ -254,6 +276,8 @@ class Pty {
   /// Throws a [StateError] if a previous [detach] call is still in
   /// progress - overlapping calls would race for the same completer.
   Future<void> detach() async {
+    _checkNotReleased();
+
     if (_quiescedCompleter != null) {
       throw StateError('Pty.detach() is already in progress');
     }
@@ -283,6 +307,8 @@ class Pty {
 
   /// Resumes reading from the pseudo-terminal after a previous [detach].
   void resume() {
+    _checkNotReleased();
+
     final result = _bindings.pty_resume(_handle);
 
     if (result != 0) {
@@ -305,14 +331,58 @@ class Pty {
   ///
   /// [output] and [exitCode] will never fire again after this call.
   void discard() {
+    if (_isReleased) return;
+
+    final releasedPid = pid;
     final result = _bindings.pty_discard(_handle);
 
     if (result != 0) {
       throw StateError('Failed to discard PTY: call detach() first');
     }
 
+    _releasedPid = releasedPid;
     _stdoutPort.close();
     _exitPort.close();
+  }
+
+  /// Closes the pseudo-terminal and frees its native resources. Closing the
+  /// last open copy of the terminal hangs it up, which ends the shell and its
+  /// jobs - including interactive shells that ignore the SIGTERM sent by
+  /// [kill]. A program that ignores the hangup keeps running.
+  ///
+  /// Call it even after the process has exited, to free the descriptor.
+  ///
+  /// Afterwards [write], [resize], [ackRead], [discard] and [close] do
+  /// nothing, [send] completes with `false`, [detach] and [resume] throw, and
+  /// [output] never fires again. For a pty from [Pty.start], [exitCode] still
+  /// completes when the process ends; for an accepted pty it never does.
+  ///
+  /// If a [send] for this pty is still in flight, await its result first, for
+  /// the reason given on [discard].
+  ///
+  /// Throws an [UnsupportedError] on Windows, which has no native support yet.
+  void close() {
+    if (_isReleased) return;
+
+    if (Platform.isWindows) {
+      throw UnsupportedError('Pty.close() is not implemented on Windows');
+    }
+
+    final releasedPid = pid;
+    _bindings.pty_close(_handle);
+    _releasedPid = releasedPid;
+
+    _stdoutPort.close();
+
+    // The drain sentinel a pending detach() waits for can no longer arrive.
+    _quiescedCompleter?.complete();
+    _quiescedCompleter = null;
+
+    // An accepted pty learns of the exit from the read thread just stopped,
+    // so its exit port would otherwise stay open for good.
+    if (_isAdopted) {
+      _exitPort.close();
+    }
   }
 
   /// Serves incoming offers at [endpoint] (a Unix-socket path on POSIX, a
@@ -399,6 +469,8 @@ class Pty {
     Uint8List metadata, {
     int targetPid = 0,
   }) {
+    if (_isReleased) return Future.value(false);
+
     final completer = Completer<bool>();
     final replyPort = ReceivePort();
 

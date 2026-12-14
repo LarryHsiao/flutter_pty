@@ -6,6 +6,7 @@
 #include <errno.h>
 
 #include <pthread.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
 #include <poll.h>
@@ -198,6 +199,42 @@ static void start_read_thread(PtyHandle *handle)
     pthread_t _thread;
 
     pthread_create(&_thread, NULL, &read_loop, handle);
+
+    // Never joined: detached so its stack is freed when it returns.
+    pthread_detach(_thread);
+}
+
+// Unlocks the ack mutex whoever holds it, so a read thread waiting for an
+// acknowledgement that will never come can proceed. Unlocking from another
+// thread is what pty_ack_read() already does.
+static void release_ack_mutex(PtyHandle *handle)
+{
+    pthread_mutex_trylock(&handle->mutex);
+    pthread_mutex_unlock(&handle->mutex);
+}
+
+// Wakes the read thread and returns once it has finished with the handle.
+static void stop_read_thread(PtyHandle *handle)
+{
+    pthread_mutex_lock(&handle->stop_mutex);
+
+    if (!handle->stopped)
+    {
+        char wake_byte = 1;
+        write(handle->wake_pipe[1], &wake_byte, sizeof(wake_byte));
+
+        if (handle->ackRead)
+        {
+            release_ack_mutex(handle);
+        }
+
+        while (!handle->stopped)
+        {
+            pthread_cond_wait(&handle->stop_cond, &handle->stop_mutex);
+        }
+    }
+
+    pthread_mutex_unlock(&handle->stop_mutex);
 }
 
 typedef struct WaitExitOptions
@@ -239,6 +276,8 @@ static void start_wait_exit_thread(int pid, Dart_Port port)
     pthread_t _thread;
 
     pthread_create(&_thread, NULL, &wait_exit_thread, options);
+
+    pthread_detach(_thread);
 }
 
 static void set_environment(char **environment)
@@ -356,20 +395,7 @@ FFI_PLUGIN_EXPORT int pty_detach(PtyHandle *handle)
         return -1;
     }
 
-    pthread_mutex_lock(&handle->stop_mutex);
-
-    if (!handle->stopped)
-    {
-        char wake_byte = 1;
-        write(handle->wake_pipe[1], &wake_byte, sizeof(wake_byte));
-
-        while (!handle->stopped)
-        {
-            pthread_cond_wait(&handle->stop_cond, &handle->stop_mutex);
-        }
-    }
-
-    pthread_mutex_unlock(&handle->stop_mutex);
+    stop_read_thread(handle);
 
     // A zero-length chunk is never posted by the normal read path (n <= 0
     // always just breaks), so it's a safe, unambiguous drain sentinel that
@@ -428,6 +454,20 @@ FFI_PLUGIN_EXPORT int pty_discard(PtyHandle *handle)
     free(handle);
 
     return 0;
+}
+
+FFI_PLUGIN_EXPORT int pty_close(PtyHandle *handle)
+{
+    stop_read_thread(handle);
+
+    if (handle->ackRead)
+    {
+        // The read thread may have exited holding the mutex, which must be
+        // unlocked before pty_discard() destroys it.
+        release_ack_mutex(handle);
+    }
+
+    return pty_discard(handle);
 }
 
 // ============================================================================
@@ -655,6 +695,11 @@ static void *listen_loop(void *arg)
             close(connection_fd);
             continue;
         }
+
+        // A received descriptor is inheritable. A child holding it would keep
+        // the pty open after pty_close(), so the hangup would never arrive.
+        // Set on arrival: a child may start before the offer is accepted.
+        fcntl(received_fd, F_SETFD, FD_CLOEXEC);
 
         PendingOffer *offer = malloc(sizeof(PendingOffer));
         offer->connection_fd = connection_fd;
