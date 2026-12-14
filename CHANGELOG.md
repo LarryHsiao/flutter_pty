@@ -1,3 +1,7 @@
+## Unreleased
+* Add `Pty.close()` (not yet on Windows): closes the terminal and frees its
+  native resources, ending shells that ignore the SIGTERM sent by `kill()`.
+
 ## 0.4.2
 * Fix Linux compile error, thanks [@mengyanshou].
 
